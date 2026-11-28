@@ -1,0 +1,547 @@
+from flask import Flask, render_template_string, request, jsonify, send_from_directory
+import sqlite3
+import socket
+from datetime import datetime
+import os
+
+app = Flask(__name__)
+
+DB_NAME = "mat3am_uae_pro.db"
+IMAGES_DIR = "menu_images"
+RESTAURANT_NAME = "مطعم الأمين - AL AMIN RESTAURANT"
+TRN_NUMBER = "100458923400003"
+VAT_RATE = 0.05
+
+# ==========================================
+# تقديم صور المنيو المحفوظة محلياً
+# ==========================================
+@app.route('/menu_images/<path:filename>')
+def serve_menu_image(filename):
+    return send_from_directory(IMAGES_DIR, filename)
+
+# ==========================================
+# واجهة التطبيق الموحد (زبائن + نادل/مدير)
+# ==========================================
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>{{ restaurant_name }} - App</title>
+    <style>
+        :root {
+            --bg: #12121a;
+            --card: #1e1e2e;
+            --accent: #00b894;
+            --accent2: #0984e3;
+            --danger: #d63031;
+            --warn: #fdcb6e;
+            --text: #ffffff;
+            --muted: #b2bec3;
+        }
+        * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }
+        body { margin: 0; background: var(--bg); color: var(--text); padding-bottom: 85px; }
+        
+        /* شريط علوي */
+        .topbar {
+            background: #181824; padding: 12px 15px; position: sticky; top: 0; z-index: 100;
+            display: flex; justify-content: space-between; align-items: center;
+            border-bottom: 1px solid #2d2d44;
+        }
+        .topbar h1 { margin: 0; font-size: 16px; color: #00cec9; }
+        
+        /* التبديل بين وضع الزبون ووضع الإدارة/النادل */
+        .mode-switch {
+            display: flex; background: #252538; border-radius: 25px; padding: 3px;
+        }
+        .mode-btn {
+            border: none; background: transparent; color: var(--muted); padding: 6px 12px;
+            border-radius: 20px; font-weight: bold; font-size: 12px; cursor: pointer;
+        }
+        .mode-btn.active { background: var(--accent); color: white; }
+
+        /* الأقسام */
+        .cats {
+            display: flex; overflow-x: auto; gap: 8px; padding: 10px 12px;
+            background: #161622; position: sticky; top: 53px; z-index: 90;
+        }
+        .cat-pill {
+            background: #2d2d44; color: white; border: none; padding: 7px 14px;
+            border-radius: 20px; white-space: nowrap; font-size: 13px; font-weight: bold; cursor: pointer;
+        }
+        .cat-pill.active { background: var(--accent); }
+
+        /* شبكة الأصناف */
+        .grid {
+            display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; padding: 10px 12px;
+        }
+        @media (min-width: 768px) { .grid { grid-template-columns: repeat(4, 1fr); } }
+        
+        .food-card {
+            background: var(--card); border-radius: 12px; overflow: hidden;
+            border: 1px solid #2d2d44; display: flex; flex-direction: column;
+        }
+        .food-card img { width: 100%; height: 115px; object-fit: cover; background: #252538; }
+        .food-info { padding: 8px; flex-grow: 1; display: flex; flex-direction: column; justify-content: space-between; }
+        .food-title { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
+        .food-price { color: #55efc4; font-weight: bold; font-size: 13px; margin-bottom: 8px; }
+        .add-btn {
+            background: var(--accent2); color: white; border: none; padding: 8px;
+            border-radius: 8px; font-weight: bold; width: 100%; cursor: pointer;
+        }
+        .add-btn:active { transform: scale(0.97); }
+
+        /* شريط السلة السفلي */
+        .cart-bar {
+            position: fixed; bottom: 0; left: 0; right: 0; background: #00b894; color: white;
+            padding: 12px 18px; display: flex; justify-content: space-between; align-items: center;
+            font-weight: bold; z-index: 200; cursor: pointer; box-shadow: 0 -3px 15px rgba(0,0,0,0.5);
+        }
+
+        /* نافذة السلة المنبثقة */
+        .modal {
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.8);
+            z-index: 300; justify-content: center; align-items: flex-end;
+        }
+        .modal-content {
+            background: var(--card); width: 100%; max-width: 550px; border-radius: 20px 20px 0 0;
+            padding: 18px; max-height: 90vh; overflow-y: auto;
+        }
+        .form-group { margin-bottom: 10px; }
+        .form-group label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+        .form-control {
+            width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #3c3c54;
+            background: #12121a; color: white; font-size: 14px;
+        }
+        .cart-item {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 8px 0; border-bottom: 1px solid #2d2d44;
+        }
+        .qty-ctrl button {
+            background: #2d2d44; color: white; border: none; width: 28px; height: 28px;
+            border-radius: 6px; font-weight: bold;
+        }
+
+        /* لوحة النادل والمدير */
+        .admin-section { display: none; padding: 12px; }
+        .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 15px; }
+        .stat-box { background: var(--card); padding: 10px; border-radius: 10px; text-align: center; border: 1px solid #2d2d44; }
+        .stat-box small { color: var(--muted); font-size: 11px; display: block; }
+        .stat-box strong { color: #55efc4; font-size: 15px; }
+
+        .tables-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 18px; }
+        .table-card {
+            padding: 12px; border-radius: 10px; text-align: center; font-weight: bold; font-size: 13px;
+        }
+        .t-free { background: #00b894; color: white; }
+        .t-busy { background: #d63031; color: white; }
+
+        .order-card {
+            background: var(--card); padding: 12px; border-radius: 10px; margin-bottom: 10px;
+            border-right: 4px solid var(--warn);
+        }
+        .order-card.ready { border-right-color: var(--accent); opacity: 0.75; }
+        .ready-btn {
+            background: var(--accent); color: white; border: none; padding: 7px 12px;
+            border-radius: 6px; font-weight: bold; margin-top: 8px; cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="topbar">
+        <h1>🍽️ {{ restaurant_name }}</h1>
+        <div class="mode-switch">
+            <button class="mode-btn active" id="btnCustomer" onclick="switchMode('customer')">🛍️ طلب (زبون/نادل)</button>
+            <button class="mode-btn" id="btnStaff" onclick="switchMode('staff')">👨‍🍳 المطبخ والإدارة</button>
+        </div>
+    </div>
+
+    <!-- ========================================== -->
+    <!-- 1. واجهة الطلب (للزبائن أونلاين + النادل) -->
+    <!-- ========================================== -->
+    <div id="customerView">
+        <div class="cats" id="catsBar"></div>
+        <div class="grid" id="menuGrid"></div>
+    </div>
+
+    <!-- ========================================== -->
+    <!-- 2. واجهة المطبخ والطاولات والإدارة -->
+    <!-- ========================================== -->
+    <div id="staffView" class="admin-section">
+        <div class="stats-row">
+            <div class="stat-box"><small>إجمالي المبيعات</small><strong id="stSales">0.00 AED</strong></div>
+            <div class="stat-box"><small>ضريبة VAT 5%</small><strong id="stVat" style="color:#ffeaa7">0.00 AED</strong></div>
+            <div class="stat-box"><small>عدد الفواتير</small><strong id="stCount" style="color:#74b9ff">0</strong></div>
+        </div>
+
+        <h3 style="margin:8px 0; font-size:15px;">🪑 حالة طاولات الصالة</h3>
+        <div class="tables-grid" id="tablesGrid"></div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin:12px 0;">
+            <h3 style="margin:0; font-size:15px;">👨‍🍳 شاشة المطبخ والطلبات المباشرة (KDS)</h3>
+            <button onclick="loadStaffData()" style="background:#2d2d44; color:white; border:none; padding:5px 10px; border-radius:6px;">🔄 تحديث</button>
+        </div>
+        <div id="ordersList"></div>
+    </div>
+
+    <!-- شريط السلة السفلي -->
+    <div class="cart-bar" id="cartBar" onclick="openCart()">
+        <span>🛒 السلة (<span id="cartCount">0</span> أصناف)</span>
+        <span id="cartTotalBar">0.00 AED ◀ إتمام الطلب</span>
+    </div>
+
+    <!-- نافذة إتمام الطلب -->
+    <div class="modal" id="cartModal">
+        <div class="modal-content">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <h3 style="margin:0;">🧾 مراجعة وإرسال الطلب</h3>
+                <button onclick="closeCart()" style="background:#d63031; color:white; border:none; padding:5px 10px; border-radius:6px;">✕ إغلاق</button>
+            </div>
+
+            <div id="cartItemsList" style="margin-bottom:12px;"></div>
+
+            <div class="form-group">
+                <label>نوع الطلب:</label>
+                <select id="orderType" class="form-control" onchange="toggleTableField()">
+                    <option value="توصيل أونلاين (App Delivery)">🛵 توصيل للمنزل (Delivery)</option>
+                    <option value="صالة (Dine-in)">🪑 صالة داخل المطعم (نادل / طاولة)</option>
+                    <option value="سفري (Takeaway)">🛍️ استلام من المطعم (Takeaway)</option>
+                </select>
+            </div>
+
+            <div class="form-group" id="tableGroup" style="display:none;">
+                <label>رقم الطاولة (1 إلى 12):</label>
+                <select id="tableNo" class="form-control">
+                    {% for i in range(1, 13) %}
+                    <option value="{{ i }}">طاولة {{ i }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label>رقم الهاتف (واتساب) / العنوان:</label>
+                <input type="text" id="customerPhone" class="form-control" placeholder="مثال: 0501234567 - دبي مارينا">
+            </div>
+
+            <div class="form-group">
+                <label>طريقة الدفع:</label>
+                <select id="paymentMethod" class="form-control">
+                    <option value="نقداً عند الاستلام (Cash)">💵 نقداً (Cash)</option>
+                    <option value="بطاقة (Visa / MasterCard)">💳 بطاقة (Visa / Card)</option>
+                    <option value="Apple Pay / تحويل">📱 Apple Pay / تحويل</option>
+                </select>
+            </div>
+
+            <div style="background:#12121a; padding:10px; border-radius:8px; margin-bottom:12px; font-size:13px;">
+                <div>المجموع الفرعي: <strong id="mSub">0.00</strong> AED</div>
+                <div style="color:#ffeaa7;">ضريبة القيمة المضافة (5% VAT): <strong id="mVat">0.00</strong> AED</div>
+                <div style="color:#55efc4; font-size:16px; margin-top:4px;">الإجمالي النهائي: <strong id="mGrand">0.00</strong> AED</div>
+            </div>
+
+            <button onclick="submitOrder()" style="width:100%; background:#00b894; color:white; border:none; padding:14px; border-radius:10px; font-size:16px; font-weight:bold; cursor:pointer;">
+                ✅ إرسال الطلب للمطبخ والكاشير
+            </button>
+        </div>
+    </div>
+
+<script>
+    let menuData = [];
+    let cart = [];
+    let currentCat = "الكل";
+
+    async function loadMenu() {
+        const res = await fetch('/api/menu');
+        menuData = await res.json();
+        renderCats();
+        renderMenu();
+    }
+
+    function renderCats() {
+        const cats = ["الكل", ...new Set(menuData.map(i => i.category))];
+        const bar = document.getElementById('catsBar');
+        bar.innerHTML = cats.map(c => 
+            `<button class="cat-pill ${c === currentCat ? 'active' : ''}" onclick="setCat('${c}')">${c}</button>`
+        ).join('');
+    }
+
+    function setCat(c) {
+        currentCat = c;
+        renderCats();
+        renderMenu();
+    }
+
+    function renderMenu() {
+        const filtered = currentCat === "الكل" ? menuData : menuData.filter(i => i.category === currentCat);
+        const grid = document.getElementById('menuGrid');
+        grid.innerHTML = filtered.map(item => `
+            <div class="food-card">
+                <img src="${item.image_url}" alt="${item.name}">
+                <div class="food-info">
+                    <div>
+                        <div class="food-title">${item.name}</div>
+                        <div class="food-price">${item.price.toFixed(2)} AED</div>
+                    </div>
+                    <button class="add-btn" onclick="addToCart('${item.name}', ${item.price})">➕ أضف للسلة</button>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    function addToCart(name, price) {
+        const found = cart.find(i => i.name === name);
+        if (found) found.qty++;
+        else cart.push({ name, price, qty: 1 });
+        updateCartUI();
+    }
+
+    function changeQty(idx, delta) {
+        cart[idx].qty += delta;
+        if (cart[idx].qty <= 0) cart.splice(idx, 1);
+        updateCartUI();
+        renderCartModal();
+    }
+
+    function updateCartUI() {
+        const count = cart.reduce((s, i) => s + i.qty, 0);
+        const sub = cart.reduce((s, i) => s + (i.qty * i.price), 0);
+        const grand = sub * 1.05;
+        document.getElementById('cartCount').innerText = count;
+        document.getElementById('cartTotalBar').innerText = `${grand.toFixed(2)} AED ◀ إتمام الطلب`;
+    }
+
+    function openCart() {
+        if (cart.length === 0) { alert("السلة فارغة! اختر وجبة أولاً."); return; }
+        renderCartModal();
+        document.getElementById('cartModal').style.display = 'flex';
+    }
+
+    function closeCart() {
+        document.getElementById('cartModal').style.display = 'none';
+    }
+
+    function toggleTableField() {
+        const type = document.getElementById('orderType').value;
+        document.getElementById('tableGroup').style.display = type.includes("صالة") ? "block" : "none";
+    }
+
+    function renderCartModal() {
+        const list = document.getElementById('cartItemsList');
+        list.innerHTML = cart.map((item, idx) => `
+            <div class="cart-item">
+                <div><strong>${item.name}</strong><br><small>${item.price.toFixed(2)} AED</small></div>
+                <div class="qty-ctrl">
+                    <button onclick="changeQty(${idx}, -1)">-</button>
+                    <span style="margin:0 8px; font-weight:bold;">${item.qty}</span>
+                    <button onclick="changeQty(${idx}, 1)">+</button>
+                </div>
+            </div>
+        `).join('');
+
+        const sub = cart.reduce((s, i) => s + (i.qty * i.price), 0);
+        const vat = sub * 0.05;
+        const grand = sub + vat;
+        document.getElementById('mSub').innerText = sub.toFixed(2);
+        document.getElementById('mVat').innerText = vat.toFixed(2);
+        document.getElementById('mGrand').innerText = grand.toFixed(2);
+    }
+
+    async function submitOrder() {
+        const payload = {
+            order_type: document.getElementById('orderType').value,
+            table_no: document.getElementById('orderType').value.includes("صالة") ? document.getElementById('tableNo').value : "App",
+            customer_phone: document.getElementById('customerPhone').value || "App User",
+            payment_method: document.getElementById('paymentMethod').value,
+            items: cart
+        };
+
+        const res = await fetch('/api/order', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (data.status === "ok") {
+            alert(`✅ تم إرسال الطلب بنجاح!\nرقم الفاتورة: ${data.order_no}\nالإجمالي: ${data.total.toFixed(2)} AED`);
+            cart = [];
+            updateCartUI();
+            closeCart();
+        }
+    }
+
+    function switchMode(mode) {
+        if (mode === 'customer') {
+            document.getElementById('customerView').style.display = 'block';
+            document.getElementById('cartBar').style.display = 'flex';
+            document.getElementById('staffView').style.display = 'none';
+            document.getElementById('btnCustomer').classList.add('active');
+            document.getElementById('btnStaff').classList.remove('active');
+        } else {
+            document.getElementById('customerView').style.display = 'none';
+            document.getElementById('cartBar').style.display = 'none';
+            document.getElementById('staffView').style.display = 'block';
+            document.getElementById('btnStaff').classList.add('active');
+            document.getElementById('btnCustomer').classList.remove('active');
+            loadStaffData();
+        }
+    }
+
+    async function loadStaffData() {
+        const res = await fetch('/api/staff_dashboard');
+        const data = await res.json();
+
+        document.getElementById('stSales').innerText = `${data.sales.toFixed(2)} AED`;
+        document.getElementById('stVat').innerText = `${data.vat.toFixed(2)} AED`;
+        document.getElementById('stCount').innerText = data.count;
+
+        document.getElementById('tablesGrid').innerHTML = data.tables.map(t => `
+            <div class="table-card ${t.status === 'مشغولة' ? 't-busy' : 't-free'}">
+                طاولة ${t.table_no}<br>
+                <small>${t.status === 'مشغولة' ? '🔴 ' + t.total.toFixed(2) + ' AED' : '🟢 فارغة'}</small>
+            </div>
+        `).join('');
+
+        document.getElementById('ordersList').innerHTML = data.orders.map(o => `
+            <div class="order-card ${o.status.includes('جاهز') ? 'ready' : ''}">
+                <div style="display:flex; justify-content:space-between;">
+                    <strong>${o.order_no} - ${o.order_type} (طاولة: ${o.table_no})</strong>
+                    <span style="color:#55efc4;">${o.total.toFixed(2)} AED</span>
+                </div>
+                <div style="margin:6px 0; font-size:13px; color:#dfe6e9;">${o.items}</div>
+                <div style="font-size:12px; color:#b2bec3;">📞 ${o.phone} | 🕒 ${o.created_at} | الحالة: <strong>${o.status}</strong></div>
+                ${!o.status.includes('جاهز') ? `<button class="ready-btn" onclick="markReady(${o.id})">✅ تحديد كـ جاهز</button>` : ''}
+            </div>
+        `).join('');
+    }
+
+    async function markReady(id) {
+        await fetch(`/api/order_ready/${id}`, { method: 'POST' });
+        loadStaffData();
+    }
+
+    loadMenu();
+    setInterval(() => {
+        if (document.getElementById('staffView').style.display === 'block') loadStaffData();
+    }, 8000);
+</script>
+</body>
+</html>
+"""
+
+# ==========================================
+# مسارات الـ API المتصلة بقاعدة البيانات
+# ==========================================
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE, restaurant_name=RESTAURANT_NAME)
+
+@app.route('/api/menu')
+def api_menu():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT id, name, category, price, image_path FROM menu")
+    items = []
+    for mid, name, cat, price, img_p in c.fetchall():
+        fname = os.path.basename(img_p) if img_p else ""
+        items.append({
+            "id": mid,
+            "name": name,
+            "category": cat,
+            "price": price,
+            "image_url": f"/menu_images/{fname}" if fname else ""
+        })
+    conn.close()
+    return jsonify(items)
+
+@app.route('/api/order', methods=['POST'])
+def api_create_order():
+    data = request.json
+    cart = data.get("items", [])
+    if not cart:
+        return jsonify({"status": "error"}), 400
+
+    subtotal = sum(i["qty"] * i["price"] for i in cart)
+    vat = round(subtotal * VAT_RATE, 2)
+    total = round(subtotal + vat, 2)
+    items_str = " | ".join([f"{i['name']} (x{i['qty']})" for i in cart])
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    order_no = f"APP-{datetime.now().strftime('%H%M%S')}"
+    o_type = data.get("order_type", "App")
+    t_no = str(data.get("table_no", "App"))
+    phone = data.get("customer_phone", "")
+    pay = data.get("payment_method", "Cash")
+
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''INSERT INTO orders 
+                 (order_no, order_type, table_no, customer_phone, items, subtotal, discount, vat, total, payment_method, kitchen_status, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'قيد التحضير', ?)''',
+              (order_no, o_type, t_no, phone, items_str, subtotal, vat, total, pay, now))
+
+    if t_no.isdigit():
+        items_json = " | ".join([f"{i['name']}x{i['qty']}@{i['price']}" for i in cart])
+        c.execute("UPDATE active_tables SET status='مشغولة', items_json=?, total=?, opened_at=? WHERE table_no=?",
+                  (items_json, total, datetime.now().strftime("%H:%M"), int(t_no)))
+
+    conn.commit()
+    conn.close()
+    return jsonify({"status": "ok", "order_no": order_no, "total": total})
+
+@app.route('/api/staff_dashboard')
+def api_staff_dashboard():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+
+    c.execute("SELECT SUM(total), SUM(vat), COUNT(*) FROM orders")
+    sales, vat, count = c.fetchone()
+
+    c.execute("SELECT table_no, status, total FROM active_tables")
+    tables = [{"table_no": r[0], "status": r[1], "total": r[2]} for r in c.fetchall()]
+
+    c.execute("SELECT id, order_no, order_type, table_no, customer_phone, items, total, kitchen_status, created_at FROM orders ORDER BY id DESC LIMIT 25")
+    orders = [{
+        "id": r[0], "order_no": r[1], "order_type": r[2], "table_no": r[3],
+        "phone": r[4], "items": r[5], "total": r[6], "status": r[7], "created_at": r[8]
+    } for r in c.fetchall()]
+
+    conn.close()
+    return jsonify({
+        "sales": sales or 0.0,
+        "vat": vat or 0.0,
+        "count": count or 0,
+        "tables": tables,
+        "orders": orders
+    })
+
+@app.route('/api/order_ready/<int:oid>', methods=['POST'])
+def api_order_ready(oid):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("UPDATE orders SET kitchen_status='✅ جاهز' WHERE id=?", (oid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"status": "ok"})
+
+def get_local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+if __name__ == '__main__':
+    local_ip = get_local_ip()
+    print("\n" + "="*55)
+    print(f"🚀 تطبيق {RESTAURANT_NAME} يعمل الآن!")
+    print(f"📱 افتح هذا الرابط من هاتفك (نفس شبكة Wi-Fi):")
+    print(f"   http://{local_ip}:5000")
+    print(f"💻 أو من نفس الكمبيوتر:")
+    print(f"   http://127.0.0.1:5000")
+    print("="*55 + "\n")
+    app.run(host='0.0.0.0', port=5000, debug=False)
